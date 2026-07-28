@@ -117,8 +117,14 @@ function BoxAIMeetingDemo() {
   const [interimText, setInterimText] = useState("");
   const [transcript, setTranscript] = useState([]);
   const [minutes, setMinutes] = useState({ agenda: [], decisions: [], actionItems: [] });
+  const [helpfulInfo, setHelpfulInfo] = useState([]);
   const [supportsSpeech, setSupportsSpeech] = useState(true);
   const [errorNote, setErrorNote] = useState("");
+
+  // Box AI へは常に「最新の議事録 + 最新のお役立ち情報」を渡して差分更新させるため、
+  // stateと同じ値をrefにも持たせて、コールバックから同期的に読めるようにする。
+  const minutesRef = useRef({ agenda: [], decisions: [], actionItems: [] });
+  const helpfulInfoRef = useRef([]);
 
   const recognitionRef = useRef(null);
   const bufferRef = useRef("");
@@ -176,28 +182,33 @@ function BoxAIMeetingDemo() {
     setIsProcessing(true);
     setErrorNote("");
 
-    setMinutes((currentMinutes) => {
-      fetch("/api/minutes", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ currentMinutes, newTranscript: textToSend }),
+    fetch("/api/minutes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        currentMinutes: minutesRef.current,
+        currentHelpfulInfo: helpfulInfoRef.current,
+        newTranscript: textToSend,
+      }),
+    })
+      .then((r) => r.json())
+      .then((data) => {
+        if (data.error) throw new Error(data.error);
+        // 要約とお役立ち情報はレスポンス上で分かれているので、そのまま別々のstateへ
+        minutesRef.current = data.minutes;
+        setMinutes(data.minutes);
+        helpfulInfoRef.current = data.helpfulInfo || [];
+        setHelpfulInfo(data.helpfulInfo || []);
       })
-        .then((r) => r.json())
-        .then((data) => {
-          if (data.error) throw new Error(data.error);
-          setMinutes(data);
-        })
-        .catch((err) => {
-          console.error(err);
-          setErrorNote("議事録の更新に失敗しました: " + err.message);
-        })
-        .finally(() => {
-          processingRef.current = false;
-          setIsProcessing(false);
-          if (bufferRef.current.trim()) flushToLLM();
-        });
-      return currentMinutes;
-    });
+      .catch((err) => {
+        console.error(err);
+        setErrorNote("議事録の更新に失敗しました: " + err.message);
+      })
+      .finally(() => {
+        processingRef.current = false;
+        setIsProcessing(false);
+        if (bufferRef.current.trim()) flushToLLM();
+      });
   }, []);
 
   const queueForMinutes = useCallback((text) => {
@@ -401,15 +412,52 @@ function BoxAIMeetingDemo() {
             `}
           </div>
 
-          <!-- transcript side panel -->
-          <div class="w-72 border-l border-[#e8e8e8] flex flex-col shrink-0 bg-[#fbfbfb]">
-            <div class="px-4 py-3 border-b border-[#e8e8e8] flex items-center gap-1.5 text-xs font-bold text-[#6f6f6f]">
-              <${AiButton} size=${18} /> リアルタイム文字起こし
+          <!-- side panel: 文字起こし(上) と お役立ち情報(下) -->
+          <div class="w-80 border-l border-[#e8e8e8] flex flex-col shrink-0 bg-[#fbfbfb]">
+
+            <!-- transcript -->
+            <div class="flex-1 flex flex-col min-h-0">
+              <div class="px-4 py-3 border-b border-[#e8e8e8] flex items-center gap-1.5 text-xs font-bold text-[#6f6f6f]">
+                <${AiButton} size=${18} /> リアルタイム文字起こし
+              </div>
+              <div class="flex-1 overflow-y-auto px-4 py-3 space-y-2">
+                ${transcript.map((t, i) => html`<p key=${i} class="text-[#4e4e4e] text-xs leading-relaxed">${t.text}</p>`)}
+                ${interimText && html`<p class="text-[#909090] text-xs italic leading-relaxed">${interimText}</p>`}
+                <div ref=${transcriptEndRef}></div>
+              </div>
             </div>
-            <div class="flex-1 overflow-y-auto px-4 py-3 space-y-2">
-              ${transcript.map((t, i) => html`<p key=${i} class="text-[#4e4e4e] text-xs leading-relaxed">${t.text}</p>`)}
-              ${interimText && html`<p class="text-[#909090] text-xs italic leading-relaxed">${interimText}</p>`}
-              <div ref=${transcriptEndRef}></div>
+
+            <!-- helpful info (要約とは別枠。Box AI が会話に関連する参考情報を提示する) -->
+            <div class="flex flex-col min-h-0 h-[45%] border-t border-[#e8e8e8] bg-white">
+              <div class="px-4 py-3 border-b border-[#e8e8e8] flex items-center gap-1.5 text-xs font-bold text-[#6f6f6f] shrink-0">
+                <${Icon.idea} size=${16} /> お役立ち情報
+              </div>
+              <div class="flex-1 overflow-y-auto px-3 py-3 space-y-2">
+                ${helpfulInfo.length === 0
+                  ? html`<p class="px-1 text-[#909090] text-xs leading-relaxed">
+                      会話の内容に関連する参考情報やBox内の資料がここに表示されます
+                    </p>`
+                  : helpfulInfo.map((info, i) => html`
+                      <div key=${i} class="rounded-md border border-[#e8e8e8] px-3 py-2.5 hover:border-[#bcbcbc] transition-colors">
+                        ${info.url
+                          ? html`<a href=${info.url} target="_blank" rel="noopener noreferrer"
+                                    class="text-[#0061d5] font-bold text-xs leading-snug hover:underline break-words">
+                              ${info.title}
+                            </a>`
+                          : html`<div class="text-[#222222] font-bold text-xs leading-snug break-words">${info.title}</div>`}
+                        ${info.detail && html`
+                          <p class="text-[#6f6f6f] text-[11px] leading-relaxed mt-1">${info.detail}</p>
+                        `}
+                        <div class="flex items-center gap-1 mt-1.5">
+                          ${info.source === "box"
+                            ? html`<span class="flex items-center gap-1 text-[10px] text-[#0061d5] bg-[#f2f7fd] px-1.5 py-0.5 rounded">
+                                <${Icon.folderSmall} size=${10} /> Boxの資料
+                              </span>`
+                            : html`<span class="text-[10px] text-[#6f6f6f] bg-[#f4f4f4] px-1.5 py-0.5 rounded">Box AI の参考情報</span>`}
+                        </div>
+                      </div>
+                    `)}
+              </div>
             </div>
           </div>
         </div>
