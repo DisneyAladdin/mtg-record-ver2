@@ -85,7 +85,7 @@ const HELPFUL_INSTRUCTIONS = `あなたは会議中の参加者に、話題に�
 
 {
   "helpfulInfo": [
-    {"title": string, "detail": string, "url": string_or_null, "source": "box" | "knowledge"}
+    {"title": string, "detail": string, "fileId": string_or_null}
   ]
 }
 
@@ -94,10 +94,14 @@ const HELPFUL_INSTRUCTIONS = `あなたは会議中の参加者に、話題に�
   例: 会議の議題が「Boxのハッカソン」なら、応募ルール・参加表明の期限・審査基準・過去の受賞作品などの参考情報。
 - ここで出す情報は「議事録の要約」ではない。会話の要約や発言の書き起こしを書かないこと。
 - title は20文字程度の見出し、detail は1〜2文の説明とすること。
-- 「参照可能なBoxファイル一覧」に関連するファイルがある場合は、そのファイルを根拠として使い、
-  url に "https://app.box.com/file/{ファイルID}" を設定し、source を "box" とすること。
-- 一覧に無い情報を一般知識から補う場合は、url を null、source を "knowledge" とすること。
-- url は必ず「参照可能なBoxファイル一覧」に載っているIDのみを使うこと。存在しないURLやIDを絶対に作らないこと。
+- 「参照可能なBoxファイル一覧」に、その項目の根拠になるファイルがある場合のみ、fileId にそのファイルIDを設定すること。
+- fileId を設定した項目の title と detail は、必ずそのファイルの内容についての説明にすること。
+  ファイルと関係のない一般知識を書いた項目に fileId を付けてはならない(リンク先と本文がずれる)。
+- 根拠になるファイルが一覧に無い場合は fileId を null にすること。
+  無理にファイルを結び付けるくらいなら null にすること。
+- fileId は必ず「参照可能なBoxファイル一覧」に載っているIDのみを使うこと。存在しないIDを絶対に作らないこと。
+- 既存の項目を残す場合は、その項目の fileId を別のファイルに付け替えないこと。
+  一覧に同じIDが残っていなければ fileId を null にすること。
 - 日付・期限・金額・順位など具体的な数値は、Boxファイルまたは会話に根拠がある場合のみ記載すること。
   根拠が無い場合は数値を創作せず、「社内資料の確認が必要」のように書くこと。
 - 既存のお役立ち情報は保持し、重複させず、新しい話題が出たときに追加・更新すること。
@@ -212,6 +216,12 @@ function extractJson(text) {
 const searchCache = new Map(); // query -> { at, files }
 const SEARCH_CACHE_TTL = 60000;
 
+// 一度検索でヒットしたファイルは id -> {id,name,description} で覚えておく。
+// 議題が進むと検索結果が入れ替わるが、既に提示済みの項目の根拠ファイルが候補から
+// 消えると、AIがそのIDを「一覧に無いID」とみなして別のファイルに付け替えてしまい、
+// 見出しと違うファイルへのリンクになる。過去の根拠を候補に残してこれを防ぐ。
+const knownFiles = new Map();
+
 // 検索クエリは「これまでの議題 + 直近の発話」から作る。議題はAIが既に要約した
 // 短いフレーズなので、生の発話より検索語として質が高い。
 function buildSearchQuery(minutes, newTranscript) {
@@ -249,6 +259,7 @@ async function searchBoxFiles(query) {
     const files = (data.entries || [])
       .filter((e) => e.type === "file")
       .map((e) => ({ id: e.id, name: e.name, description: e.description || "" }));
+    files.forEach((f) => knownFiles.set(f.id, f));
     searchCache.set(query, { at: Date.now(), files });
     return files;
   } catch (err) {
@@ -258,7 +269,7 @@ async function searchBoxFiles(query) {
 }
 
 function formatFileCandidates(files) {
-  if (!files.length) return "(該当ファイルなし。お役立ち情報はすべて source: \"knowledge\" として返すこと)";
+  if (!files.length) return "(該当ファイルなし。お役立ち情報はすべて fileId: null として返すこと)";
   return files
     .map((f) => `- ID: ${f.id} / ファイル名: ${f.name}${f.description ? ` / 説明: ${f.description}` : ""}`)
     .join("\n");
@@ -273,23 +284,33 @@ function normalizeMinutes(raw) {
   };
 }
 
-// 存在しないIDのURLは捨てる(ハルシネーション対策)。
+// 存在しないIDのリンクは捨てる(ハルシネーション対策)。
+// リンクのラベルはAIが書いた見出しではなく、Boxが返した実際のファイル名を使う。
+// 見出しはAIの言葉なので、リンク先のファイルとずれても検出できないため。
 function normalizeHelpfulInfo(raw, files) {
-  const validIds = new Set(files.map((f) => f.id));
+  const byId = new Map(files.map((f) => [f.id, f]));
   const items = Array.isArray(raw && raw.helpfulInfo) ? raw.helpfulInfo : [];
   return items
     .filter((i) => i && i.title)
     .slice(0, 5)
     .map((i) => {
-      const m = typeof i.url === "string" && i.url.match(/\/file\/(\d+)/);
-      const url = m && validIds.has(m[1]) ? `https://app.box.com/file/${m[1]}` : null;
+      const file = byId.get(pickFileId(i));
       return {
         title: String(i.title),
         detail: i.detail ? String(i.detail) : "",
-        url,
-        source: url ? "box" : "knowledge",
+        fileId: file ? file.id : null,
+        fileName: file ? file.name : null,
+        url: file ? `https://app.box.com/file/${file.id}` : null,
+        source: file ? "box" : "knowledge",
       };
     });
+}
+
+// fileId が本来の形式。旧形式(url)で返ってきた場合もIDだけ拾う。
+function pickFileId(item) {
+  if (item.fileId != null && /^\d+$/.test(String(item.fileId))) return String(item.fileId);
+  const m = typeof item.url === "string" && item.url.match(/\/file\/(\d+)/);
+  return m ? m[1] : null;
 }
 
 async function callBoxTextGen(prompt, anchorContent) {
@@ -321,19 +342,40 @@ async function generateMinutes(currentMinutes, newTranscript) {
   return normalizeMinutes(await callBoxTextGen(prompt, newTranscript));
 }
 
+// 既存項目が根拠にしているファイルを候補に混ぜる(検索結果から落ちても残す)。
+function withCitedFiles(files, currentHelpfulInfo) {
+  const merged = new Map(files.map((f) => [f.id, f]));
+  for (const info of currentHelpfulInfo || []) {
+    const id = info && info.fileId;
+    if (id && !merged.has(id) && knownFiles.has(id)) merged.set(id, knownFiles.get(id));
+  }
+  return [...merged.values()];
+}
+
+// AIに渡す既存項目は、リンクの結び付きが分かる形(fileId)に揃える。
+function formatCurrentHelpfulInfo(currentHelpfulInfo) {
+  const items = (currentHelpfulInfo || []).map((i) => ({
+    title: i.title,
+    detail: i.detail,
+    fileId: i.fileId || null,
+  }));
+  return JSON.stringify({ helpfulInfo: items });
+}
+
 // お役立ち情報: 話題とBoxファイル一覧を渡す。発話の逐語テキストは渡さない。
 async function generateHelpfulInfo(currentMinutes, currentHelpfulInfo, newTranscript, files) {
   const topics = ((currentMinutes && currentMinutes.agenda) || [])
     .map((a) => a && a.topic)
     .filter(Boolean);
   const themes = topics.length ? topics.join(" / ") : newTranscript;
+  const candidates = withCitedFiles(files, currentHelpfulInfo);
 
   const prompt =
     HELPFUL_INSTRUCTIONS +
     "\n\n会議で話題になっているテーマ:\n" + themes +
-    "\n\n既存のお役立ち情報JSON:\n" + JSON.stringify({ helpfulInfo: currentHelpfulInfo || [] }) +
-    "\n\n参照可能なBoxファイル一覧:\n" + formatFileCandidates(files);
-  return normalizeHelpfulInfo(await callBoxTextGen(prompt, themes), files);
+    "\n\n既存のお役立ち情報JSON:\n" + formatCurrentHelpfulInfo(currentHelpfulInfo) +
+    "\n\n参照可能なBoxファイル一覧:\n" + formatFileCandidates(candidates);
+  return normalizeHelpfulInfo(await callBoxTextGen(prompt, themes), candidates);
 }
 
 async function generateNotes(currentMinutes, currentHelpfulInfo, newTranscript) {
@@ -360,7 +402,15 @@ function corsHeaders() {
   };
 }
 
-const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css" };
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript",
+  ".css": "text/css",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".svg": "image/svg+xml",
+};
 
 const server = http.createServer(async (req, res) => {
   if (req.method === "OPTIONS") {
