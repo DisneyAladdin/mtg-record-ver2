@@ -1,0 +1,32 @@
+@import "tailwindcss";
+
+body {
+  margin: 0;
+  background: #f3f4f6;
+  font-family: var(--font-lato), -apple-system, BlinkMacSystemFont, "San Francisco", "Segoe UI",
+    Roboto, "Helvetica Neue", sans-serif;
+}
+
+/* 録音中の赤ボタンの脈動 */
+@keyframes pulse-ring {
+  0% { box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.4); }
+  70% { box-shadow: 0 0 0 6px rgba(220, 38, 38, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(220, 38, 38, 0); }
+}
+.rec-pulse { animation: pulse-ring 1.6s infinite; }
+
+/* Box AI アイコンの「処理中」表示 */
+@keyframes ai-breathe {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.08); }
+}
+.ai-breathe { animation: ai-breathe 1.4s ease-in-out infinite; }
+
+input::placeholder { color: #909090; }
+
+/* ツールバーは横スクロールさせるが、スクロールバーは Box Notes 同様に隠す */
+.toolbar-scroll {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.toolbar-scroll::-webkit-scrollbar { display: none; }
